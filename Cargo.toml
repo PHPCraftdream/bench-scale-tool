@@ -1,0 +1,25 @@
+[package]
+name = "bench-scale-tool"
+version = "0.1.0"
+edition = "2021"
+authors = ["Marat K"]
+description = "Fixed-iteration bench harness — the harness owns the macro iteration count, calibrating it to a target wall-time once and then running that static count so run time is a direct speed signal."
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["benchmark", "harness", "performance", "profiling", "iterations"]
+categories = ["development-tools::profiling", "development-tools::testing"]
+
+[lib]
+# Doctests ON: the module-docs examples (bench/bench_batched/bench_async/
+# bench_batched_async) are real compile-checked coverage, not illustration.
+doctest = true
+
+[features]
+# Opt-in: consumers with only sync workloads pay nothing for tokio.
+async = ["dep:tokio"]
+
+[dependencies]
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

@@ -1,0 +1,251 @@
+use super::super::*;
+use std::cell::Cell;
+use std::rc::Rc;
+
+// --- manifest round-trip -------------------------------------------
+
+#[test]
+fn manifest_round_trip_preserves_values() {
+    let dir = std::env::temp_dir().join(format!(
+        "bench-scale-tool-test-{}-{}",
+        std::process::id(),
+        "manifest_round_trip"
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bench-iters.txt");
+
+    let mut map = BTreeMap::new();
+    map.insert("my_bench::case_a".to_string(), 12345u64);
+    map.insert("my_bench::case_b".to_string(), 1u64);
+    save_manifest(&path, &map);
+
+    let loaded = load_manifest(&path);
+    assert_eq!(loaded, map);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_load_skips_comments_and_blank_lines() {
+    let dir = std::env::temp_dir().join(format!(
+        "bench-scale-tool-test-{}-{}",
+        std::process::id(),
+        "manifest_comments"
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bench-iters.txt");
+    std::fs::write(
+        &path,
+        "# a comment\n\nreal::key = 42\n   # indented comment\nother::key=7\n",
+    )
+    .unwrap();
+
+    let loaded = load_manifest(&path);
+    assert_eq!(loaded.get("real::key"), Some(&42));
+    assert_eq!(loaded.get("other::key"), Some(&7));
+    assert_eq!(loaded.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_load_missing_file_returns_empty() {
+    let path = std::env::temp_dir().join("bench-scale-tool-does-not-exist.txt");
+    let loaded = load_manifest(&path);
+    assert!(loaded.is_empty());
+}
+
+// --- calibrate: Simple workload --------------------------------------
+
+#[test]
+fn calibrate_simple_counts_real_iterations() {
+    let counter = Rc::new(Cell::new(0u64));
+    let c = counter.clone();
+    let mut w = Workload::Simple(Box::new(move || {
+        c.set(c.get() + 1);
+    }));
+
+    let n = calibrate_one(&mut w, Duration::from_millis(100));
+
+    // `calibrate_one` runs an untimed warm-up phase before the measured
+    // batch loop, and both phases call the same closure, so the shared
+    // counter also includes the warm-up calls — it must be >= the
+    // reported (measured-only) N, not exactly equal.
+    assert!(
+        counter.get() >= n,
+        "real call count ({}) must be >= reported N ({n}) — the counter \
+         also includes calibrate_one's warm-up calls",
+        counter.get()
+    );
+    assert!(n > 0, "a 100ms budget must yield at least one iteration");
+}
+
+#[test]
+fn calibrate_longer_budget_yields_more_iterations() {
+    let mut fast = Workload::Simple(Box::new(|| {
+        std::hint::black_box(1 + 1);
+    }));
+    let short = calibrate_one(&mut fast, Duration::from_millis(20));
+    let long = calibrate_one(&mut fast, Duration::from_millis(200));
+    assert!(
+        long > short,
+        "a 10x longer calibration budget must yield more iterations \
+         (short={short}, long={long})"
+    );
+}
+
+// --- calibrate: Batched workload --------------------------------------
+
+#[test]
+fn calibrate_batched_counts_real_iterations() {
+    let counter = Rc::new(Cell::new(0u64));
+    let c_setup = counter.clone();
+    let mut w = Workload::Batched(Box::new(move || {
+        c_setup.set(c_setup.get() + 1);
+        let start = Instant::now();
+        std::hint::black_box(1 + 1);
+        start.elapsed()
+    }));
+
+    let n = calibrate_one(&mut w, Duration::from_millis(100));
+    // Same warm-up-inclusion caveat as the Simple-workload test above.
+    assert!(counter.get() >= n);
+    assert!(n > 0);
+}
+
+// --- run_fixed: Simple workload — exact N, correct semantics ---------
+
+#[test]
+fn run_fixed_simple_executes_exactly_n_plus_warmup_calls() {
+    let counter = Rc::new(Cell::new(0u64));
+    let c = counter.clone();
+    let mut w = Workload::Simple(Box::new(move || {
+        c.set(c.get() + 1);
+    }));
+
+    let n = 5_000u64;
+    let warm = (n / 100).clamp(1, 1000); // mirrors run_fixed's own warm-up calc
+    let _elapsed = run_fixed(&mut w, n);
+
+    assert_eq!(
+        counter.get(),
+        n + warm,
+        "run_fixed must call the workload exactly n times, plus its own warm-up"
+    );
+}
+
+#[test]
+fn run_fixed_simple_elapsed_scales_with_n() {
+    // A workload with a deterministic, non-trivial per-call cost so
+    // elapsed time for 2n is meaningfully larger than for n (guards
+    // against a bug that ignores n and always does a fixed amount of
+    // work).
+    let workload = || {
+        std::hint::black_box((0..200).sum::<u64>());
+    };
+    let mut small = Workload::Simple(Box::new(workload));
+    let e_small = run_fixed(&mut small, 2_000);
+    let mut large = Workload::Simple(Box::new(workload));
+    let e_large = run_fixed(&mut large, 200_000);
+
+    assert!(
+        e_large > e_small,
+        "100x more iterations must take measurably longer \
+         (small={e_small:?}, large={e_large:?})"
+    );
+}
+
+// --- run_fixed: Batched workload — setup excluded from timing --------
+
+#[test]
+fn run_fixed_batched_excludes_setup_cost_from_elapsed() {
+    // `setup` sleeps for a long, easily-detectable duration; `routine`
+    // does nothing measurable. If `run_fixed` (or `Harness::bench_batched`)
+    // ever timed the setup, the elapsed total would balloon to
+    // N * SETUP_SLEEP — this test would then fail the upper-bound
+    // assertion below.
+    const SETUP_SLEEP: Duration = Duration::from_millis(5);
+    const N: u64 = 20;
+
+    let mut w = Workload::Batched(Box::new(move || {
+        std::thread::sleep(SETUP_SLEEP); // setup — must NOT be timed
+        let start = Instant::now();
+        std::hint::black_box(1 + 1); // routine — the only timed part
+        start.elapsed()
+    }));
+
+    let elapsed = run_fixed(&mut w, N);
+
+    // If setup leaked into the measurement, elapsed would be at least
+    // N * SETUP_SLEEP ≈ 100ms (plus warm-up, more). The routine itself
+    // is a couple of nanoseconds, so a generous 5ms upper bound proves
+    // setup was excluded.
+    assert!(
+        elapsed < Duration::from_millis(5),
+        "setup cost leaked into the timed measurement: elapsed={elapsed:?} \
+         (would be ~{:?} if the {SETUP_SLEEP:?} setup were included)",
+        SETUP_SLEEP * N as u32
+    );
+}
+
+#[test]
+fn run_fixed_batched_calls_setup_and_routine_exactly_n_plus_warmup_times() {
+    let setup_calls = Rc::new(Cell::new(0u64));
+    let routine_calls = Rc::new(Cell::new(0u64));
+    let s = setup_calls.clone();
+    let r = routine_calls.clone();
+
+    let mut w = Workload::Batched(Box::new(move || {
+        s.set(s.get() + 1);
+        let start = Instant::now();
+        r.set(r.get() + 1);
+        start.elapsed()
+    }));
+
+    let n = 3_000u64;
+    let warm = (n / 100).clamp(1, 1000);
+    let _elapsed = run_fixed(&mut w, n);
+
+    assert_eq!(setup_calls.get(), n + warm);
+    assert_eq!(routine_calls.get(), n + warm);
+}
+
+// --- end-to-end through the public Harness API -----------------------
+
+#[test]
+fn harness_bench_and_bench_batched_register_distinct_workloads() {
+    let dir = std::env::temp_dir().join(format!(
+        "bench-scale-tool-test-{}-{}",
+        std::process::id(),
+        "harness_e2e"
+    ));
+    // Emulate the `<crate>/../../bench-iters.txt` layout the harness
+    // expects: manifest_dir/../.. must resolve to `dir`.
+    let crate_dir = dir.join("crates").join("fake-crate");
+    std::fs::create_dir_all(&crate_dir).unwrap();
+
+    let mut h = Harness::new("e2e_bin", crate_dir.to_str().unwrap());
+    h.bench("simple_case", || {
+        std::hint::black_box(1 + 1);
+    });
+    h.bench_batched("batched_case", Vec::<u8>::new, |mut v| {
+        v.push(1);
+        std::hint::black_box(&v);
+    });
+    assert_eq!(h.benches.len(), 2);
+    assert_eq!(h.benches[0].0, "simple_case");
+    assert_eq!(h.benches[1].0, "batched_case");
+    assert!(matches!(h.benches[0].1, Workload::Simple(_)));
+    assert!(matches!(h.benches[1].1, Workload::Batched(_)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_path_resolves_two_levels_up_from_crate_manifest_dir() {
+    let p = manifest_path("/workspace/crates/my-crate");
+    // `.join("..").join("..")` is not normalized, but it resolves the
+    // same way the filesystem does — verify the tail components.
+    let s = p.to_string_lossy().replace('\\', "/");
+    assert!(s.ends_with("crates/my-crate/../../bench-iters.txt"));
+}
