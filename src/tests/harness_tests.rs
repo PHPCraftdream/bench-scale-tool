@@ -249,3 +249,120 @@ fn manifest_path_resolves_two_levels_up_from_crate_manifest_dir() {
     let s = p.to_string_lossy().replace('\\', "/");
     assert!(s.ends_with("crates/my-crate/../../bench-iters.txt"));
 }
+
+// --- global scale factor (--scale / BENCH_SCALE) ----------------------
+
+// Env var tests serialized because env is process-global mutable state.
+static SCALE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn with_bench_scale_env<F: FnOnce()>(value: Option<&str>, f: F) {
+    let _guard = SCALE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = std::env::var("BENCH_SCALE").ok();
+    // SAFETY: serialized via SCALE_ENV_LOCK.
+    unsafe {
+        match value {
+            Some(v) => std::env::set_var("BENCH_SCALE", v),
+            None => std::env::remove_var("BENCH_SCALE"),
+        }
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    // SAFETY: serialized via SCALE_ENV_LOCK.
+    unsafe {
+        match prev {
+            Some(v) => std::env::set_var("BENCH_SCALE", v),
+            None => std::env::remove_var("BENCH_SCALE"),
+        }
+    }
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}
+
+#[test]
+fn resolve_scale_defaults_to_one_with_no_arg_or_env() {
+    with_bench_scale_env(None, || {
+        let args = vec!["bench_bin".to_string()];
+        assert_eq!(resolve_scale(&args), 1.0);
+    });
+}
+
+#[test]
+fn resolve_scale_reads_scale_arg() {
+    with_bench_scale_env(None, || {
+        let args = vec![
+            "bench_bin".to_string(),
+            "--scale".to_string(),
+            "0.25".to_string(),
+        ];
+        assert_eq!(resolve_scale(&args), 0.25);
+    });
+}
+
+#[test]
+fn resolve_scale_reads_bench_scale_env_when_no_arg() {
+    with_bench_scale_env(Some("2.0"), || {
+        let args = vec!["bench_bin".to_string()];
+        assert_eq!(resolve_scale(&args), 2.0);
+    });
+}
+
+#[test]
+fn resolve_scale_arg_takes_precedence_over_env() {
+    with_bench_scale_env(Some("2.0"), || {
+        let args = vec![
+            "bench_bin".to_string(),
+            "--scale".to_string(),
+            "0.5".to_string(),
+        ];
+        assert_eq!(resolve_scale(&args), 0.5);
+    });
+}
+
+#[test]
+fn resolve_scale_rejects_non_positive_factor() {
+    with_bench_scale_env(None, || {
+        let args = vec![
+            "bench_bin".to_string(),
+            "--scale".to_string(),
+            "0".to_string(),
+        ];
+        assert_eq!(resolve_scale(&args), 1.0, "zero must fall back to 1.0");
+
+        let args_neg = vec![
+            "bench_bin".to_string(),
+            "--scale".to_string(),
+            "-1".to_string(),
+        ];
+        assert_eq!(
+            resolve_scale(&args_neg),
+            1.0,
+            "negative must fall back to 1.0"
+        );
+    });
+}
+
+/// End-to-end: a scaled fixed-iteration run actually executes
+/// `round(base_n * scale)` iterations, not the raw manifest N — proven by
+/// running the full manifest-read → scaled-N → run_fixed pipeline exactly
+/// as `run_harness` does internally.
+#[test]
+fn scaled_run_executes_scaled_iteration_count() {
+    let counter = Rc::new(Cell::new(0u64));
+    let c = counter.clone();
+    let mut w = Workload::Simple(Box::new(move || {
+        c.set(c.get() + 1);
+    }));
+
+    let base_n = 10_000u64;
+    let scale = 0.1;
+    let n = ((base_n as f64) * scale).round().max(1.0) as u64;
+    assert_eq!(n, 1_000);
+
+    let warm = (n / 100).clamp(1, 1000);
+    let _elapsed = run_fixed(&mut w, n);
+    assert_eq!(
+        counter.get(),
+        n + warm,
+        "scaled run must execute exactly the SCALED count, not the raw manifest N"
+    );
+}

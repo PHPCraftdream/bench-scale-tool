@@ -463,6 +463,31 @@ fn run_fixed(w: &mut Workload, n: u64) -> Duration {
     }
 }
 
+/// Resolve the global scale factor applied to every manifest N at run time.
+///
+/// Checks `--scale <factor>` in argv first, then the `BENCH_SCALE` env var,
+/// defaulting to `1.0` (full calibrated count) if neither is set. This
+/// NEVER touches the manifest file — it's a run-time view, not a
+/// destructive rewrite, so recalibration is never required just to try a
+/// different scale. `factor <= 0` is rejected (falls back to `1.0`) since a
+/// zero-or-negative iteration count is meaningless.
+fn resolve_scale(args: &[String]) -> f64 {
+    let from_arg = args
+        .iter()
+        .position(|a| a == "--scale")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse::<f64>().ok());
+    let from_env = std::env::var("BENCH_SCALE")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok());
+    let factor = from_arg.or(from_env).unwrap_or(1.0);
+    if factor > 0.0 {
+        factor
+    } else {
+        1.0
+    }
+}
+
 fn run_harness(mut h: Harness) {
     let args: Vec<String> = std::env::args().collect();
     let calibrate_secs = args
@@ -487,17 +512,24 @@ fn run_harness(mut h: Harness) {
         return;
     }
 
-    // Fixed-iteration run.
-    println!("== run `{}` (fixed iterations) ==", h.bin);
+    // Fixed-iteration run, uniformly scaled by `resolve_scale` — every
+    // workload's manifest N is multiplied by the SAME factor, so relative
+    // proportions between workloads are preserved; only the total sweep
+    // time moves. `--scale 0.1` / `BENCH_SCALE=0.1` gives a ~10× faster,
+    // still-comparable-across-runs sweep for a quick day-to-day check;
+    // `1.0` (default) is the full calibrated signal.
+    let scale = resolve_scale(&args);
+    println!("== run `{}` (fixed iterations, scale={scale:.3}) ==", h.bin);
     let mut grand_ns = 0f64;
     let mut missing = Vec::new();
     let run_start = Instant::now();
     for (id, w) in h.benches.iter_mut() {
         let key = format!("{}::{}", h.bin, id);
-        let Some(&n) = manifest.get(&key) else {
+        let Some(&base_n) = manifest.get(&key) else {
             missing.push(key);
             continue;
         };
+        let n = ((base_n as f64) * scale).round().max(1.0) as u64;
         let elapsed = run_fixed(w, n);
         let ns_per = elapsed.as_nanos() as f64 / n as f64;
         grand_ns += ns_per;

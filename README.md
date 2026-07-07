@@ -17,6 +17,11 @@ cargo bench -p my-crate --bench my_bench -- --calibrate 1
 cargo bench -p my-crate --bench my_bench
 #   record_id_single/new     8217408 iters   1081.5 ms   131.6 ns/op
 #   `record_id` wall 1.083s   SUM(ns/op) = 131.6
+
+# need the whole sweep to finish faster? scale every workload's N down
+# uniformly — ns/op stays a valid speed signal, only wall time shrinks
+cargo bench -p my-crate --bench my_bench -- --scale 0.1   # ~10x faster
+BENCH_SCALE=0.1 cargo bench -p my-crate --bench my_bench  # same, via env
 ```
 
 ## Ideology
@@ -183,6 +188,15 @@ fn main() {
   you would with Criterion's `b.iter`, so the computation is not elided.
 - `--calibrate <secs>` writes/updates the manifest; no args runs the pinned
   fixed-iteration sweep (and exits non-zero if a workload has no pinned count).
+- `--scale <factor>` (or the `BENCH_SCALE` env var, same effect, arg wins if
+  both are set) uniformly multiplies every workload's calibrated N for that
+  run only — the manifest is never rewritten. Use this to bound how long a
+  full sweep across many bench binaries takes without re-calibrating
+  anything: `--scale 0.1` runs ~10x fewer iterations per workload, so the
+  sweep finishes ~10x faster, and every workload is still scaled by the same
+  factor — relative proportions (and `ns/op`, which is always
+  `elapsed / actual_iterations_run`) stay comparable across scales. Default
+  `1.0` (the full calibrated count); non-positive values fall back to `1.0`.
 
 ## License
 
