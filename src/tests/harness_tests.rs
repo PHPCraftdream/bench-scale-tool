@@ -113,6 +113,30 @@ fn calibrate_batched_counts_real_iterations() {
     assert!(n > 0);
 }
 
+#[test]
+fn calibrate_never_repeats_a_call_pricier_than_the_budget() {
+    // A single call already far more expensive than the whole calibration
+    // budget must calibrate to n=1 (never repeated) and must be measured
+    // (and thus paid for) at most twice: once by the untimed warm-up call,
+    // once by the n=1 measured round — never a fixed batch of many.
+    let counter = Rc::new(Cell::new(0u64));
+    let c = counter.clone();
+    let mut w = Workload::Simple(Box::new(move || {
+        c.set(c.get() + 1);
+        std::thread::sleep(Duration::from_millis(50));
+    }));
+
+    let n = calibrate_one(&mut w, Duration::from_millis(5));
+
+    assert_eq!(n, 1, "a call pricier than the budget must calibrate to n=1");
+    assert_eq!(
+        counter.get(),
+        2,
+        "an expensive call must be paid for exactly twice (warm-up + one \
+         measured round), never multiplied by a fixed batch size"
+    );
+}
+
 // --- run_fixed: Simple workload — exact N, correct semantics ---------
 
 #[test]

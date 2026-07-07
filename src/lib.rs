@@ -351,7 +351,7 @@ fn manifest_path(crate_manifest_dir: &str) -> PathBuf {
 }
 
 /// Parse the manifest: `key = N` per line, `#` comments and blanks skipped.
-fn load_manifest(path: &Path) -> BTreeMap<String, u64> {
+pub fn load_manifest(path: &Path) -> BTreeMap<String, u64> {
     let mut map = BTreeMap::new();
     let Ok(text) = fs::read_to_string(path) else {
         return map;
@@ -371,7 +371,7 @@ fn load_manifest(path: &Path) -> BTreeMap<String, u64> {
 }
 
 /// Rewrite the manifest sorted, with a hand-edit header.
-fn save_manifest(path: &Path, map: &BTreeMap<String, u64>) {
+pub fn save_manifest(path: &Path, map: &BTreeMap<String, u64>) {
     let mut out = String::new();
     out.push_str("# Fixed-iteration bench manifest (bench-scale-tool).\n");
     out.push_str("# Format: <bin>::<id> = <iterations>\n");
@@ -388,48 +388,83 @@ fn save_manifest(path: &Path, map: &BTreeMap<String, u64>) {
     }
 }
 
-/// Count how many iterations of `w` run within `dur` (after a brief
-/// warm-up). [`Workload::Simple`] is bulk-timed in batches — the
-/// per-iteration `Instant::now()` cost never touches it. [`Workload::Batched`]
-/// must call the closure once per iteration (it interleaves untimed setup
-/// with timed measurement internally), so its wall-clock check happens
-/// every iteration.
+/// Proportional-jump calibration: start at n=1, measure the wall-clock
+/// cost of calling `call` that many times, and use THAT round's own
+/// measured rate (`dur / elapsed`) to jump `n` straight toward an estimate
+/// of what the budget allows — refining the estimate every round — until
+/// the measured elapsed time reaches `dur`. The final round's elapsed time
+/// then scales `n` down (or up) to land as close to `dur` as that last
+/// data point allows.
+///
+/// This replaces a fixed "batch of 64, check elapsed between batches"
+/// scheme that was blind to per-call cost: an expensive call (an
+/// `O(N^2)`-by-design workload, say) could run 64 times — many CPU-minutes
+/// — before the loop ever looked at the clock. Starting at n=1 means the
+/// very first measurement already reveals the per-call cost, so a call
+/// pricier than `dur` returns immediately after running ONCE (scaled down
+/// to `n=1`, never repeated) instead of being multiplied by a blind batch
+/// size.
+///
+/// Jumping by the measured ratio (rather than blindly doubling) converges
+/// in ~1-2 rounds for a workload with a stable per-call cost, instead of
+/// ~log2(target_n) doubling rounds — e.g. a nanosecond-scale call that
+/// calibrates to millions of iterations needs ~20+ doubling rounds but
+/// only 2 proportional-jump rounds (measure the rate at a small n, then
+/// jump straight to the estimate). Total measured work is comparable
+/// either way (one extra confirming round beyond the ideal `n`), but the
+/// wall-clock overhead per round (an `Instant::now()` pair plus whatever
+/// fixed per-call dispatch cost) is paid far fewer times.
+fn calibrate_doubling(dur: Duration, mut call: impl FnMut(u64)) -> u64 {
+    // Untimed warm-up: one throwaway call absorbs first-call skew (lazy
+    // statics, page faults, allocator warm-up, JIT-adjacent branch
+    // prediction) before any timing decision depends on its cost.
+    call(1);
+
+    let mut n: u64 = 1;
+    loop {
+        let start = Instant::now();
+        call(n);
+        let elapsed = start.elapsed();
+        if elapsed >= dur || n >= (1u64 << 40) {
+            if elapsed.is_zero() {
+                return n;
+            }
+            let scaled = (n as f64) * (dur.as_secs_f64() / elapsed.as_secs_f64());
+            return scaled.round().max(1.0) as u64;
+        }
+        // Jump straight to this round's rate-based estimate of the target
+        // n, refined every round. `elapsed` is a strictly-positive
+        // Duration smaller than `dur` at this point (the branch above
+        // already returned for `elapsed >= dur`), so `elapsed.is_zero()`
+        // only guards clock-resolution noise (a call so cheap the timer
+        // couldn't resolve it) — fall back to plain doubling until the
+        // timer picks up a nonzero reading to compute a ratio from.
+        n = if elapsed.is_zero() {
+            n.saturating_mul(2)
+        } else {
+            let ratio = dur.as_secs_f64() / elapsed.as_secs_f64();
+            (((n as f64) * ratio).round() as u64).max(n + 1)
+        };
+    }
+}
+
+/// Count how many iterations of `w` run within `dur`, via
+/// [`calibrate_doubling`]. Both workload shapes reduce to "call the
+/// closure `n` times and measure wall-clock" for calibration purposes —
+/// [`Workload::Batched`]'s own per-iteration [`Duration`] return is only
+/// needed by [`run_fixed`]'s reporting, not by calibration.
 fn calibrate_one(w: &mut Workload, dur: Duration) -> u64 {
     match w {
-        Workload::Simple(f) => {
-            let warm = Duration::from_millis(50).min(dur / 4);
-            let warm_end = Instant::now() + warm;
-            while Instant::now() < warm_end {
+        Workload::Simple(f) => calibrate_doubling(dur, |n| {
+            for _ in 0..n {
                 f();
             }
-            let batch = 64u64;
-            let start = Instant::now();
-            let mut n = 0u64;
-            loop {
-                for _ in 0..batch {
-                    f();
-                }
-                n += batch;
-                if start.elapsed() >= dur {
-                    break;
-                }
-            }
-            n
-        }
-        Workload::Batched(f) => {
-            let warm = Duration::from_millis(50).min(dur / 4);
-            let warm_end = Instant::now() + warm;
-            while Instant::now() < warm_end {
+        }),
+        Workload::Batched(f) => calibrate_doubling(dur, |n| {
+            for _ in 0..n {
                 f();
             }
-            let start = Instant::now();
-            let mut n = 0u64;
-            while start.elapsed() < dur {
-                f();
-                n += 1;
-            }
-            n.max(1)
-        }
+        }),
     }
 }
 
@@ -521,13 +556,31 @@ fn run_harness(mut h: Harness) {
     let scale = resolve_scale(&args);
     println!("== run `{}` (fixed iterations, scale={scale:.3}) ==", h.bin);
     let mut grand_ns = 0f64;
-    let mut missing = Vec::new();
+    let mut manifest_dirty = false;
     let run_start = Instant::now();
     for (id, w) in h.benches.iter_mut() {
         let key = format!("{}::{}", h.bin, id);
-        let Some(&base_n) = manifest.get(&key) else {
-            missing.push(key);
-            continue;
+        // Self-healing: a workload with no manifest entry yet (new since
+        // the last `--calibrate` pass, or a target-level "already
+        // calibrated" skip in a caller like bench-cli's `calibrate_all_at`
+        // that only checks for ANY entry under this bin, not every
+        // workload) is calibrated on the spot with a sane default budget,
+        // instead of failing the whole run. This was a real bug: a bench
+        // file gaining new workloads after its first calibration pass
+        // left them permanently uncalibrated (skip logic saw the OLD
+        // entries and never re-ran calibration), so every later `run`/
+        // `sweep` hit this and aborted — a single new workload could
+        // break the entire target forever until someone noticed the
+        // error and re-ran `--calibrate --force` by hand.
+        let base_n = match manifest.get(&key) {
+            Some(&n) => n,
+            None => {
+                let n = calibrate_one(w, Duration::from_secs_f64(1.0));
+                println!("  {key} -> {n} iters (JIT-calibrated — was missing from manifest)");
+                manifest.insert(key.clone(), n);
+                manifest_dirty = true;
+                n
+            }
         };
         let n = ((base_n as f64) * scale).round().max(1.0) as u64;
         let elapsed = run_fixed(w, n);
@@ -545,15 +598,12 @@ fn run_harness(mut h: Harness) {
         h.bin,
         wall.as_secs_f64()
     );
-    if !missing.is_empty() {
-        eprintln!(
-            "!! {} workload(s) missing from manifest — calibrate first:",
-            missing.len()
+    if manifest_dirty {
+        save_manifest(&path, &manifest);
+        println!(
+            "== manifest updated with newly JIT-calibrated workloads: {} ==",
+            path.display()
         );
-        for m in &missing {
-            eprintln!("     {m}");
-        }
-        std::process::exit(1);
     }
 }
 

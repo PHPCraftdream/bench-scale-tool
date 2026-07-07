@@ -151,7 +151,35 @@ drives every async call through `Runtime::block_on` — your workload never
 touches a runtime directly. See the crate's module-level rustdoc for a full
 worked example.
 
-## Usage
+## CLI — install once, run from anywhere
+
+`bench-cli` (in `src/bin/bench-cli.rs`) drives calibration, sweeps, and
+history from any target workspace. Install it once via `cargo install` —
+this puts it on `PATH` (`~/.cargo/bin`, already on `PATH` on every OS), so
+there is no manual build step and no path to hand-assemble per invocation:
+
+```bash
+cargo install --path /path/to/bench-scale-tool --bin bench-cli --force
+```
+
+From then on, from inside ANY target workspace (any OS shell — cmd.exe,
+PowerShell, bash):
+
+```bash
+bench-cli list
+bench-cli calibrate-to-budget 60
+bench-cli sweep
+bench-cli history
+```
+
+`bench-cli` walks up from the current directory to find the target
+workspace's `Cargo.toml`/`crates/` root — it does not need to know its own
+install location or the caller's. Re-run the `cargo install --force` above
+after changing `bench-scale-tool`'s source to pick up the update; a plain
+`scripts/bench.sh` (source-tree convenience wrapper, same repo) remains for
+one-off runs from a checkout without installing.
+
+## Library usage
 
 Add it as a dev-dependency and give the bench a custom `main` (Cargo
 `harness = false`):
