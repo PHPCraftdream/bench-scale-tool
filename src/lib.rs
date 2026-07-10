@@ -398,7 +398,12 @@ pub fn load_manifest(path: &Path) -> BTreeMap<String, u64> {
 }
 
 /// Rewrite the manifest sorted, with a hand-edit header.
-pub fn save_manifest(path: &Path, map: &BTreeMap<String, u64>) {
+///
+/// Returns `true` if the write succeeded, `false` otherwise (with a
+/// diagnostic already printed to stderr) — callers MUST check this so a
+/// silently-failed write can't masquerade as a successful calibration run.
+#[must_use = "a failed manifest write must be surfaced to the caller (non-zero exit / Err), not silently ignored"]
+pub fn save_manifest(path: &Path, map: &BTreeMap<String, u64>) -> bool {
     let mut out = String::new();
     out.push_str("# Fixed-iteration bench manifest (bench-scale-tool).\n");
     out.push_str("# Format: <bin>::<id> = <iterations>\n");
@@ -412,7 +417,9 @@ pub fn save_manifest(path: &Path, map: &BTreeMap<String, u64>) {
     }
     if let Err(e) = fs::write(path, out) {
         eprintln!("!! failed to write manifest {}: {e}", path.display());
+        return false;
     }
+    true
 }
 
 /// Proportional-jump calibration: start at n=1, measure the wall-clock
@@ -569,7 +576,9 @@ fn run_harness(mut h: Harness) {
             println!("  {key} -> {n} iters");
             manifest.insert(key, n);
         }
-        save_manifest(&path, &manifest);
+        if !save_manifest(&path, &manifest) {
+            std::process::exit(1);
+        }
         println!("== manifest written: {} ==", path.display());
         return;
     }
@@ -626,7 +635,9 @@ fn run_harness(mut h: Harness) {
         wall.as_secs_f64()
     );
     if manifest_dirty {
-        save_manifest(&path, &manifest);
+        if !save_manifest(&path, &manifest) {
+            std::process::exit(1);
+        }
         println!(
             "== manifest updated with newly JIT-calibrated workloads: {} ==",
             path.display()

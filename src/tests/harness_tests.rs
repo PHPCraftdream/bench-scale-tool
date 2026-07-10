@@ -17,12 +17,34 @@ fn manifest_round_trip_preserves_values() {
     let mut map = BTreeMap::new();
     map.insert("my_bench::case_a".to_string(), 12345u64);
     map.insert("my_bench::case_b".to_string(), 1u64);
-    save_manifest(&path, &map);
+    assert!(save_manifest(&path, &map));
 
     let loaded = load_manifest(&path);
     assert_eq!(loaded, map);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_save_reports_failure_when_write_is_impossible() {
+    // Point at a path whose parent directory does not exist (and is never
+    // created) — `fs::write` must fail with a NotFound-style error on both
+    // Windows and Unix, so this is a reliable, non-flaky failure trigger
+    // that doesn't depend on permission bits (chmod-based tricks are
+    // fragile/unsupported on Windows).
+    let dir = std::env::temp_dir().join(format!(
+        "bench-scale-tool-test-{}-{}",
+        std::process::id(),
+        "manifest_save_failure"
+    ));
+    // Deliberately do NOT create `dir` — its child path is unwritable.
+    let path = dir.join("nested").join("bench-iters.txt");
+
+    let mut map = BTreeMap::new();
+    map.insert("my_bench::case_a".to_string(), 1u64);
+
+    assert!(!save_manifest(&path, &map));
+    assert!(!path.exists());
 }
 
 #[test]

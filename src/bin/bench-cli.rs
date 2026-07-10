@@ -966,7 +966,12 @@ fn cmd_calibrate_to_budget(repo_root: &Path, args: &[String]) -> Result<(), Stri
             for v in manifest.values_mut() {
                 *v = ((*v as f64) * factor).round().max(1.0) as u64;
             }
-            bench_scale_tool::save_manifest(&manifest_path, &manifest);
+            if !bench_scale_tool::save_manifest(&manifest_path, &manifest) {
+                return Err(format!(
+                    "failed to write scaled manifest to {}",
+                    manifest_path.display()
+                ));
+            }
             log.log(&format!(
                 "==> scaled {} manifest entries by {factor:.4}x",
                 manifest.len()
@@ -1003,7 +1008,12 @@ fn cmd_calibrate_to_budget(repo_root: &Path, args: &[String]) -> Result<(), Stri
             for v in manifest.values_mut() {
                 *v = ((*v as f64) * refine_factor).round().max(1.0) as u64;
             }
-            bench_scale_tool::save_manifest(&manifest_path, &manifest);
+            if !bench_scale_tool::save_manifest(&manifest_path, &manifest) {
+                return Err(format!(
+                    "failed to write refined manifest to {}",
+                    manifest_path.display()
+                ));
+            }
             log.log(&format!(
                 "==> refinement: confirm wall {confirm_wall:.1}s vs target {target_secs:.1}s \
                  -> scaled manifest by {refine_factor:.4}x (next sweep should be closer)"
