@@ -267,11 +267,153 @@ fn harness_bench_and_bench_batched_register_distinct_workloads() {
 
 #[test]
 fn manifest_path_resolves_two_levels_up_from_crate_manifest_dir() {
+    // A synthetic, non-existent path: the walk-up finds no real Cargo.toml
+    // anywhere in its ancestry (the path isn't even on disk), so this
+    // exercises the fallback branch — same as before this function learned
+    // to walk up looking for a real `[workspace]` Cargo.toml.
     let p = manifest_path("/workspace/crates/my-crate");
     // `.join("..").join("..")` is not normalized, but it resolves the
     // same way the filesystem does — verify the tail components.
     let s = p.to_string_lossy().replace('\\', "/");
     assert!(s.ends_with("crates/my-crate/../../bench-iters.txt"));
+}
+
+// --- manifest_path: real workspace-root walk-up ------------------------
+
+#[test]
+fn manifest_path_finds_workspace_root_one_level_up_flat_layout() {
+    // Flat layout: <ws>/<member> — Cargo.toml with [workspace] lives
+    // exactly ONE level up from the crate's manifest dir.
+    let dir = std::env::temp_dir().join(format!(
+        "bench-scale-tool-test-{}-{}",
+        std::process::id(),
+        "manifest_path_flat"
+    ));
+    let member_dir = dir.join("member");
+    std::fs::create_dir_all(&member_dir).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"member\"]\n",
+    )
+    .unwrap();
+
+    let p = manifest_path(member_dir.to_str().unwrap());
+    assert_eq!(p, dir.join("bench-iters.txt"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_path_finds_workspace_root_two_levels_up_crates_layout() {
+    // Traditional layout: <ws>/crates/<name> — Cargo.toml with [workspace]
+    // lives TWO levels up. Prove the walk-up actually found it (not that
+    // the old `../../` math happened to compute the same path by
+    // coincidence) by also placing a decoy, non-workspace Cargo.toml one
+    // level further up still — if the walk stopped too early or too late,
+    // the resolved manifest would land next to the decoy instead.
+    let dir = std::env::temp_dir().join(format!(
+        "bench-scale-tool-test-{}-{}",
+        std::process::id(),
+        "manifest_path_crates_layout"
+    ));
+    let ws_root = dir.join("workspace-root");
+    let crates_dir = ws_root.join("crates");
+    let crate_dir = crates_dir.join("my-crate");
+    std::fs::create_dir_all(&crate_dir).unwrap();
+    // Decoy one level above the real workspace root: a Cargo.toml WITHOUT
+    // [workspace] — must never be mistaken for the workspace root.
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"decoy\"\n").unwrap();
+    std::fs::write(
+        ws_root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/my-crate\"]\n",
+    )
+    .unwrap();
+
+    let p = manifest_path(crate_dir.to_str().unwrap());
+    assert_eq!(p, ws_root.join("bench-iters.txt"));
+    // Explicitly confirm it's not the decoy directory.
+    assert_ne!(p, dir.join("bench-iters.txt"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_path_finds_workspace_root_three_levels_up() {
+    // Deeper nesting: <ws>/a/b/<name> — Cargo.toml with [workspace] lives
+    // THREE levels up.
+    let dir = std::env::temp_dir().join(format!(
+        "bench-scale-tool-test-{}-{}",
+        std::process::id(),
+        "manifest_path_deep_nesting"
+    ));
+    let crate_dir = dir.join("a").join("b").join("my-crate");
+    std::fs::create_dir_all(&crate_dir).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a/b/my-crate\"]\n",
+    )
+    .unwrap();
+
+    let p = manifest_path(crate_dir.to_str().unwrap());
+    assert_eq!(p, dir.join("bench-iters.txt"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_path_falls_back_when_no_workspace_ancestor_exists() {
+    // No Cargo.toml at all in the ancestor chain (a bare tempdir) — must
+    // fall back to the old `../../bench-iters.txt` behavior cleanly, not
+    // panic or error.
+    let dir = std::env::temp_dir().join(format!(
+        "bench-scale-tool-test-{}-{}",
+        std::process::id(),
+        "manifest_path_no_workspace"
+    ));
+    let crate_dir = dir.join("lone-crate");
+    std::fs::create_dir_all(&crate_dir).unwrap();
+
+    let p = manifest_path(crate_dir.to_str().unwrap());
+    let expected = PathBuf::from(crate_dir.to_str().unwrap())
+        .join("..")
+        .join("..")
+        .join("bench-iters.txt");
+    assert_eq!(p, expected);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_path_falls_back_when_only_non_workspace_cargo_toml_present() {
+    // A Cargo.toml exists in the ancestry, but none of them declare
+    // [workspace] (a standalone, non-workspace crate) — must still fall
+    // back to the old behavior.
+    let dir = std::env::temp_dir().join(format!(
+        "bench-scale-tool-test-{}-{}",
+        std::process::id(),
+        "manifest_path_standalone_crate"
+    ));
+    let crate_dir = dir.join("standalone-crate");
+    std::fs::create_dir_all(&crate_dir).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"not-a-workspace\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"standalone-crate\"\n",
+    )
+    .unwrap();
+
+    let p = manifest_path(crate_dir.to_str().unwrap());
+    let expected = PathBuf::from(crate_dir.to_str().unwrap())
+        .join("..")
+        .join("..")
+        .join("bench-iters.txt");
+    assert_eq!(p, expected);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // --- global scale factor (--scale / BENCH_SCALE) ----------------------

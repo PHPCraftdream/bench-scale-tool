@@ -222,8 +222,9 @@ impl Harness {
     /// `bin` is the bench name (matches `[[bench]] name`); it prefixes every
     /// manifest key (`<bin>::<id>`). `crate_manifest_dir` MUST be
     /// `env!("CARGO_MANIFEST_DIR")` from the calling bench — it locates the
-    /// consuming workspace-root manifest (`<crate>/../../bench-iters.txt`),
-    /// which assumes the standard `<workspace>/crates/<name>` layout.
+    /// consuming workspace-root manifest by walking up from there to the
+    /// nearest ancestor `Cargo.toml` declaring `[workspace]`, so any
+    /// workspace layout works, not just `<workspace>/crates/<name>`.
     pub fn new(bin: &str, crate_manifest_dir: &str) -> Self {
         Self {
             bin: bin.to_string(),
@@ -340,12 +341,36 @@ impl Harness {
     }
 }
 
-/// Workspace-root manifest path: `<crate_manifest_dir>/../../bench-iters.txt`.
+/// Workspace-root manifest path.
 ///
-/// Every crate lives at `<workspace>/crates/<name>`, so two levels up is the
-/// workspace root — a single shared manifest across all bench binaries of
-/// that workspace.
+/// Walks up from `crate_manifest_dir` looking for the nearest ancestor
+/// directory containing a `Cargo.toml` whose contents declare `[workspace]`;
+/// the manifest lives next to that file
+/// (`<workspace-root>/bench-iters.txt`). This supports any workspace
+/// layout — flat `<ws>/<member>`, the traditional `<ws>/crates/<name>`, or
+/// deeper nesting — instead of assuming a fixed number of levels.
+///
+/// If no such ancestor exists (e.g. a standalone, non-workspace crate, or a
+/// synthetic path with no real filesystem ancestry — as used by some unit
+/// tests), falls back to the OLD, byte-for-byte behavior of
+/// `<crate_manifest_dir>/../../bench-iters.txt` for backward compatibility
+/// with the previously-assumed `<workspace>/crates/<name>` layout.
 fn manifest_path(crate_manifest_dir: &str) -> PathBuf {
+    let mut dir = PathBuf::from(crate_manifest_dir);
+    loop {
+        let candidate = dir.join("Cargo.toml");
+        if candidate.is_file() {
+            if let Ok(text) = fs::read_to_string(&candidate) {
+                if text.contains("[workspace]") {
+                    return dir.join("bench-iters.txt");
+                }
+            }
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    // Fallback: old behavior, byte for byte.
     PathBuf::from(crate_manifest_dir)
         .join("..")
         .join("..")
