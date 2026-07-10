@@ -9,6 +9,9 @@ readme = "README.md"
 keywords = ["benchmark", "harness", "performance", "profiling", "iterations"]
 categories = ["development-tools::profiling", "development-tools::testing"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [lib]
 # Doctests OFF: the module-docs examples (bench/bench_batched/bench_async/
 # bench_batched_async) are illustration only (`ignore`d fences). Each has a
