@@ -2,10 +2,12 @@
 name = "bench-scale-tool"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.65"
 authors = ["Marat K"]
 description = "Fixed-iteration bench harness — the harness owns the macro iteration count, calibrating it to a target wall-time once and then running that static count so run time is a direct speed signal."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
+repository = "https://github.com/PHPCraftdream/bench-scale-tool"
 keywords = ["benchmark", "harness", "performance", "profiling", "iterations"]
 categories = ["development-tools::profiling", "development-tools::testing"]
 
