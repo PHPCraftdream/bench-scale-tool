@@ -215,7 +215,9 @@ fn main() {
 - Put `black_box` around each workload's result inside the closure, exactly as
   you would with Criterion's `b.iter`, so the computation is not elided.
 - `--calibrate <secs>` writes/updates the manifest; no args runs the pinned
-  fixed-iteration sweep (and exits non-zero if a workload has no pinned count).
+  fixed-iteration sweep. A workload with no manifest entry is not an error: it
+  is JIT-calibrated on the spot (1s budget), the manifest is updated in
+  memory, and the file is rewritten to disk at the end of the run.
 - `--scale <factor>` (or the `BENCH_SCALE` env var, same effect, arg wins if
   both are set) uniformly multiplies every workload's calibrated N for that
   run only — the manifest is never rewritten. Use this to bound how long a
