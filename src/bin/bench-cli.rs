@@ -416,8 +416,6 @@ fn run_bench_exe(repo_root: &Path, exe: &Path, extra: &[&str]) -> Result<(), Str
     }
 }
 
-/// Like [`run_bench_exe`], but captures stdout for parsing — the direct-exe
-/// counterpart of [`cargo_bench_captured`].
 /// Like [`run_bench_exe`], but also returns the captured stdout for parsing
 /// (`parse_bench_output`). Streams stdout LINE BY LINE as the child
 /// produces it — logging (and thus echoing to `bench-run.log`) each line

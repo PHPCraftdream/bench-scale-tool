@@ -143,3 +143,84 @@ fn async_calibrate_then_run_pipeline() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --- module-doc async examples, executed for real (see the module docs'
+// `ignore`d fence for the illustration these mirror) -----------------
+
+/// Module-doc async plan 1 (shared setup, [`Harness::bench_async`]): the
+/// whole future is timed and its result must be computed correctly on
+/// every iteration.
+#[test]
+fn doc_example_async_shared_setup_fetch_computes_correct_value() {
+    let dir = std::env::temp_dir().join(format!(
+        "bench-scale-tool-test-{}-{}",
+        std::process::id(),
+        "doc_example_async_plan1"
+    ));
+    let crate_dir = dir.join("crates").join("fake-crate");
+    std::fs::create_dir_all(&crate_dir).unwrap();
+
+    async fn fetch(n: u64) -> u64 {
+        n * 2
+    }
+
+    let last_result = Rc::new(Cell::new(0u64));
+    let lr = last_result.clone();
+
+    let mut h = Harness::new("doc_async_bin", crate_dir.to_str().unwrap());
+    h.bench_async("fetch", move || {
+        let lr = lr.clone();
+        async move {
+            lr.set(std::hint::black_box(fetch(42).await));
+        }
+    });
+
+    let _elapsed = run_fixed(&mut h.benches[0].1, 5);
+    assert_eq!(last_result.get(), 84);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Module-doc async plan 2 (fresh-per-iteration setup,
+/// [`Harness::bench_batched_async`]): `insert_after_async_open` must see an
+/// EMPTY `Vec` every iteration — if async `setup` leaked state across
+/// iterations, the vec's length would grow past 1 instead of staying
+/// pinned at 1 after every push.
+#[test]
+fn doc_example_async_batched_setup_gets_fresh_vec_every_iteration() {
+    let dir = std::env::temp_dir().join(format!(
+        "bench-scale-tool-test-{}-{}",
+        std::process::id(),
+        "doc_example_async_plan2"
+    ));
+    let crate_dir = dir.join("crates").join("fake-crate");
+    std::fs::create_dir_all(&crate_dir).unwrap();
+
+    let max_len = Rc::new(Cell::new(0usize));
+    let m = max_len.clone();
+
+    let mut h = Harness::new("doc_async_bin", crate_dir.to_str().unwrap());
+    h.bench_batched_async(
+        "insert_after_async_open",
+        || async { Vec::<u64>::new() },
+        move |mut v: Vec<u64>| {
+            let m = m.clone();
+            async move {
+                v.push(std::hint::black_box(1));
+                if v.len() > m.get() {
+                    m.set(v.len());
+                }
+            }
+        },
+    );
+
+    let _elapsed = run_fixed(&mut h.benches[0].1, 20);
+    assert_eq!(
+        max_len.get(),
+        1,
+        "setup must hand a FRESH empty Vec every iteration — length grew \
+         past 1, meaning state leaked across iterations"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

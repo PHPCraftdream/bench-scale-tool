@@ -34,7 +34,9 @@
 //! construction, one-time allocation, and any per-iteration setup that is
 //! not the thing under test must be excluded. There are exactly three
 //! correct shapes — pick the one matching how your setup relates to a
-//! single iteration:
+//! single iteration. The snippets below are illustration only (`ignore`d
+//! fences, not compiled doctests); each has a real, executed equivalent in
+//! `src/tests/harness_tests.rs` / `src/tests/async_tests.rs`.
 //!
 //! ### 1. Setup once, shared across iterations — [`Harness::bench`]
 //!
@@ -42,7 +44,7 @@
 //! mutation, or mutation that doesn't invalidate later iterations), build
 //! the fixture ONCE outside the closure and capture it by reference:
 //!
-//! ```no_run
+//! ```ignore
 //! use std::hint::black_box;
 //! use bench_scale_tool::Harness;
 //!
@@ -67,7 +69,7 @@
 //! still be excluded from the timing. Use `bench_batched`: `setup` runs
 //! untimed before every iteration, only `routine` is measured.
 //!
-//! ```no_run
+//! ```ignore
 //! use std::hint::black_box;
 //! use std::collections::HashMap;
 //! use bench_scale_tool::Harness;
@@ -101,7 +103,7 @@
 //! Don't smuggle it into another bench's setup phase — give it its own,
 //! explicit workload with [`Harness::bench`]:
 //!
-//! ```no_run
+//! ```ignore
 //! # use std::hint::black_box;
 //! # use bench_scale_tool::Harness;
 //! # fn build_index() -> Vec<u64> { Vec::new() }
@@ -132,7 +134,7 @@
 //! same "the harness owns the scaling policy, not the benchmark" model —
 //! your workload never touches a runtime directly.
 //!
-//! ```no_run
+//! ```ignore
 //! # #[cfg(feature = "async")]
 //! # mod example {
 //! use std::hint::black_box;
@@ -155,7 +157,7 @@
 //!         "insert_after_async_open",
 //!         || async { Vec::<u64>::new() }, // setup — NOT timed
 //!         |mut v| async move {
-//!             black_box(v.push(1)); // routine — ONLY this is timed
+//!             v.push(black_box(1)); // routine — ONLY this is timed
 //!         },
 //!     );
 //!

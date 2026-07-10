@@ -10,9 +10,10 @@ keywords = ["benchmark", "harness", "performance", "profiling", "iterations"]
 categories = ["development-tools::profiling", "development-tools::testing"]
 
 [lib]
-# Doctests ON: the module-docs examples (bench/bench_batched/bench_async/
-# bench_batched_async) are real compile-checked coverage, not illustration.
-doctest = true
+# Doctests OFF: the module-docs examples (bench/bench_batched/bench_async/
+# bench_batched_async) are illustration only (`ignore`d fences). Each has a
+# real, executed equivalent in src/tests/{harness,async}_tests.rs instead.
+doctest = false
 
 [features]
 # Opt-in: consumers with only sync workloads pay nothing for tokio.

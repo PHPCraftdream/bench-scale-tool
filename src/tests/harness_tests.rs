@@ -390,3 +390,107 @@ fn scaled_run_executes_scaled_iteration_count() {
         "scaled run must execute exactly the SCALED count, not the raw manifest N"
     );
 }
+
+// --- module-doc examples, executed for real (see the module docs'
+// `ignore`d fences for the illustration these mirror) ---------------
+
+/// Module-doc plan 1 (shared setup, [`Harness::bench`]): a fixture built
+/// once outside the closure and captured by move must still be summed
+/// correctly on every iteration.
+#[test]
+fn doc_example_shared_setup_bench_computes_correct_sum() {
+    let dir = std::env::temp_dir().join(format!(
+        "bench-scale-tool-test-{}-{}",
+        std::process::id(),
+        "doc_example_plan1"
+    ));
+    let crate_dir = dir.join("crates").join("fake-crate");
+    std::fs::create_dir_all(&crate_dir).unwrap();
+
+    let data: Vec<u64> = (0..10_000).collect();
+    let expected: u64 = data.iter().sum();
+    let last_result = Rc::new(Cell::new(0u64));
+    let lr = last_result.clone();
+
+    let mut h = Harness::new("doc_bin", crate_dir.to_str().unwrap());
+    h.bench("sum", move || {
+        lr.set(std::hint::black_box(data.iter().sum::<u64>()));
+    });
+
+    let _elapsed = run_fixed(&mut h.benches[0].1, 5);
+    assert_eq!(last_result.get(), expected);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Module-doc plan 2 (fresh-per-iteration setup, [`Harness::bench_batched`]):
+/// `insert_into_empty_map` must see an EMPTY map every iteration — if
+/// `setup` leaked state across iterations, the insert would eventually
+/// return `Some` (a key already present) instead of always `None`.
+#[test]
+fn doc_example_batched_setup_gets_fresh_map_every_iteration() {
+    let dir = std::env::temp_dir().join(format!(
+        "bench-scale-tool-test-{}-{}",
+        std::process::id(),
+        "doc_example_plan2"
+    ));
+    let crate_dir = dir.join("crates").join("fake-crate");
+    std::fs::create_dir_all(&crate_dir).unwrap();
+
+    let saw_stale_map = Rc::new(Cell::new(false));
+    let flag = saw_stale_map.clone();
+
+    let mut h = Harness::new("doc_bin", crate_dir.to_str().unwrap());
+    h.bench_batched(
+        "insert_into_empty_map",
+        std::collections::HashMap::<u64, u64>::new,
+        move |mut map| {
+            if std::hint::black_box(map.insert(1, 1)).is_some() {
+                flag.set(true);
+            }
+        },
+    );
+
+    let _elapsed = run_fixed(&mut h.benches[0].1, 20);
+    assert!(
+        !saw_stale_map.get(),
+        "setup must hand a FRESH empty map every iteration — insert returned \
+         Some, meaning a stale map leaked across iterations"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Module-doc plan 3 (the setup itself is the workload, [`Harness::bench`]):
+/// a "build cost" workload must be called exactly once per (post-warm-up)
+/// iteration, same contract as plan 1's shared-setup shape.
+#[test]
+fn doc_example_standalone_build_cost_bench_calls_builder_every_iteration() {
+    let dir = std::env::temp_dir().join(format!(
+        "bench-scale-tool-test-{}-{}",
+        std::process::id(),
+        "doc_example_plan3"
+    ));
+    let crate_dir = dir.join("crates").join("fake-crate");
+    std::fs::create_dir_all(&crate_dir).unwrap();
+
+    fn build_index() -> Vec<u64> {
+        (0..100).collect()
+    }
+
+    let calls = Rc::new(Cell::new(0u64));
+    let c = calls.clone();
+
+    let mut h = Harness::new("doc_bin", crate_dir.to_str().unwrap());
+    h.bench("index_build_cost", move || {
+        c.set(c.get() + 1);
+        std::hint::black_box(build_index());
+    });
+
+    let n = 7u64;
+    let warm = (n / 100).clamp(1, 1000);
+    let _elapsed = run_fixed(&mut h.benches[0].1, n);
+    assert_eq!(calls.get(), n + warm);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
