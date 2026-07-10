@@ -18,7 +18,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace
       - run: cargo test --workspace --all-features
@@ -27,7 +27,7 @@ jobs:
     name: fmt + clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -38,7 +38,7 @@ jobs:
     name: docs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo doc --all-features --no-deps
         env:
@@ -48,11 +48,11 @@ jobs:
     name: MSRV (1.71)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.71.0
       # The committed Cargo.lock is written by the repo's usual (much newer)
-      # toolchain and uses a lockfile format the 1.65 cargo can't parse.
-      # Drop it so 1.65 resolves and writes its own — this job checks
+      # toolchain and uses a lockfile format the 1.71 cargo can't parse.
+      # Drop it so 1.71 resolves and writes its own — this job checks
       # source compatibility with the MSRV, not the pinned dependency set.
       - run: rm -f Cargo.lock
       - run: cargo check --workspace --all-features
