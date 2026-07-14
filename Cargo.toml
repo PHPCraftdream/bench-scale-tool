@@ -8,6 +8,7 @@ description = "Fixed-iteration bench harness — the harness owns the macro iter
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/PHPCraftdream/bench-scale-tool"
+homepage = "https://docs.rs/bench-scale-tool"
 keywords = ["benchmark", "harness", "performance", "profiling", "iterations"]
 categories = ["development-tools::profiling", "development-tools::testing"]
 

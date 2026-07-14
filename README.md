@@ -1,5 +1,11 @@
 # bench-scale-tool
 
+[![Crates.io](https://img.shields.io/crates/v/bench-scale-tool.svg)](https://crates.io/crates/bench-scale-tool)
+[![docs.rs](https://img.shields.io/docsrs/bench-scale-tool)](https://docs.rs/bench-scale-tool)
+[![CI](https://github.com/PHPCraftdream/bench-scale-tool/actions/workflows/ci.yml/badge.svg)](https://github.com/PHPCraftdream/bench-scale-tool/actions/workflows/ci.yml)
+[![License](https://img.shields.io/crates/l/bench-scale-tool.svg)](#license)
+[![MSRV](https://img.shields.io/badge/MSRV-1.71-blue.svg)](Cargo.toml)
+
 **A fixed-iteration benchmark harness for Rust. The harness owns the
 iteration count — not the benchmark, and not a statistics engine.**
 
@@ -355,6 +361,11 @@ machine-local and safe to delete or gitignore — none of them are the
 /bench-history.log
 /bench-run-baselines.txt
 ```
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup and the PR gate.
+See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ## License
 
