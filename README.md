@@ -187,7 +187,9 @@ Add it as a dev-dependency and give the bench a custom `main` (Cargo
 ```toml
 # Cargo.toml
 [dev-dependencies]
-bench-scale-tool = { path = "…/bench-scale-tool" }  # or a version once published
+bench-scale-tool = "0.1"
+# still on a checkout, not yet using the published crate?
+# bench-scale-tool = { path = "…/bench-scale-tool" }
 # add `features = ["async"]` if any bench in this crate uses
 # bench_async / bench_batched_async
 
@@ -210,8 +212,10 @@ fn main() {
 ```
 
 - `Harness::new(bin, env!("CARGO_MANIFEST_DIR"))` — `bin` prefixes every
-  manifest key; the manifest dir locates `bench-iters.txt` at the workspace
-  root (assumes the standard `<workspace>/crates/<name>` layout).
+  manifest key; the manifest dir locates `bench-iters.txt` by walking up from
+  `crate_manifest_dir` to the nearest ancestor `Cargo.toml` declaring
+  `[workspace]` — any workspace layout works (flat, `crates/<name>`, or
+  deeper nesting), not just a fixed number of directory levels.
 - Put `black_box` around each workload's result inside the closure, exactly as
   you would with Criterion's `b.iter`, so the computation is not elided.
 - `--calibrate <secs>` writes/updates the manifest; no args runs the pinned
@@ -227,6 +231,130 @@ fn main() {
   factor — relative proportions (and `ns/op`, which is always
   `elapsed / actual_iterations_run`) stay comparable across scales. Default
   `1.0` (the full calibrated count); non-positive values fall back to `1.0`.
+- A bare positional substring (e.g. `cargo bench --bench my_bench -- new`)
+  filters which workloads run/recalibrate — only those whose `<bin>::<id>`
+  or `<id>` contains it. Combine with the flags in any order. See
+  [Recipe 3](#recipe-3-optimize-one-workload) below — this is the direct
+  binding for `bench-cli run`'s mask.
+
+## Recipes — the three things this tool is for
+
+Everything below assumes `bench-cli` is installed (`cargo install --path
+/path/to/bench-scale-tool --bin bench-cli --force`) and run from anywhere
+inside your target workspace.
+
+### Recipe 1: manage the benchmark suite
+
+You have dozens of `[[bench]]` targets scattered across crates and want one
+place to see, calibrate, and run all of them.
+
+```bash
+# what benches exist, and in which crate?
+bench-cli list
+#   shamir-engine             backend_matrix
+#   shamir-engine             filter_eval
+#   shamir-types              record_id
+#   ...
+#   42 bench targets total.
+
+# calibrate every target that has no manifest entry yet, 1s/workload
+bench-cli calibrate-all
+# killed halfway through? just re-run — already-calibrated targets are
+# skipped (bench-iters.txt IS the checkpoint), so it resumes where it left off
+bench-cli calibrate-all
+
+# force-recalibrate everything (e.g. after a machine change)
+bench-cli calibrate-all --force
+
+# run the full suite once, exactly at the pinned counts
+bench-cli sweep
+```
+
+`bench-iters.txt` (workspace root) is the single artifact all of this reads
+and writes — plain text, diffable, meant to be committed. Nudge a count by
+hand, or delete a line to force its recalibration on the next run.
+
+### Recipe 2: keep the whole sweep's wall-time on a budget
+
+A 40-bench sweep that takes 20 minutes doesn't get run before every commit.
+Pin it to a target duration once:
+
+```bash
+# probe -> measure -> scale -> confirm, so a plain `sweep` lands close to 60s
+bench-cli calibrate-to-budget 60
+
+# from now on, this is a ~60s pulse check — run it before/after any perf change
+bench-cli sweep
+
+# need it even faster for a quick day-to-day glance? scale down for THIS run
+# only, without touching the manifest:
+bench-cli sweep 0.25            # ~4x faster, ns/op stays comparable
+
+# track it over time
+bench-cli history               # table of the last 10 sweeps
+bench-cli history-diff          # per-workload delta between the last 2 sweeps
+bench-cli history-diff 1 5      # most recent vs. 5 sweeps ago
+```
+
+Re-run `calibrate-to-budget` again whenever the suite grows enough that a
+plain `sweep` has drifted far from the target.
+
+### Recipe 3: optimize ONE workload
+
+This is the tight loop: change code, measure just the one thing you're
+touching, see the delta, repeat — without waiting for 40 unrelated benches
+to run first.
+
+```bash
+# a single workload, 5 back-to-back runs for a stable reading, quick scale
+# so each round is fast while you iterate:
+bench-cli run shamir-types record_id record_id_single/new -n 5 --scale 0.05
+#   workload                                       runs        best      median        mean    Δ median
+#   record_id::record_id_single/new                   5      118.20      120.40      121.05      -3.2% fast
+
+# a MASK, not a single name — every workload whose id contains the
+# substring runs together (same repeat count, same report):
+bench-cli run shamir-types record_id record_id_single -n 3
+#   record_id::record_id_single/new                   3         ...
+#   record_id::record_id_single/push_into_fresh_vec    3         ...
+
+# `--only` is the same thing, spelled as a flag (handy when scripting):
+bench-cli run shamir-engine backend_matrix --only fjall -n 3 --scale 0.5
+
+# compare against a FIXED point instead of the rolling baseline (e.g. you
+# want every attempt this session measured against the pre-optimization
+# number, not against your last attempt):
+bench-cli run shamir-types record_id new -n 5           # baseline = this run
+bench-cli run shamir-types record_id new -n 5 --keep-baseline  # attempt 1
+bench-cli run shamir-types record_id new -n 5 --keep-baseline  # attempt 2
+```
+
+Each `run` reports `best` / `median` / `mean` across the `-n`/`--repeat`
+runs and a `Δ median` against `bench-run-baselines.txt` (workspace root, one
+section per bench, rolling — each `run` overwrites its bench's section
+unless `--keep-baseline`). No mask → every workload in that one bench runs.
+This never touches `bench-iters.txt` or `bench-history.log` — `run` is a
+throwaway, as-fast-as-possible loop; `sweep` is the recorded, whole-suite
+signal.
+
+## Generated files (gitignore these)
+
+`bench-cli` writes three convenience files at the workspace root, all
+machine-local and safe to delete or gitignore — none of them are the
+"эталон" (that's `bench-iters.txt`, meant to be committed):
+
+- `bench-run.log` — live progress mirror for the long multi-target commands
+  (`calibrate-all`, `sweep`, `calibrate-to-budget`), truncated fresh each run.
+- `bench-history.log` — one record per `sweep`, read by `history` /
+  `history-diff`. Local trend data, not a shared team ledger.
+- `bench-run-baselines.txt` — rolling per-bench baselines for `run`'s
+  `Δ median` column.
+
+```gitignore
+/bench-run.log
+/bench-history.log
+/bench-run-baselines.txt
+```
 
 ## License
 

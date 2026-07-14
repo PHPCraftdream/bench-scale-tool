@@ -334,8 +334,16 @@ impl Harness {
         self
     }
 
-    /// Entry point — call last. Parses argv: `--calibrate <secs>` writes the
-    /// manifest, no args runs the pinned fixed-iteration sweep.
+    /// Entry point — call last. Parses argv:
+    ///
+    /// * `--calibrate <secs>` — measure & pin each workload's iteration count.
+    /// * `--scale <factor>` (or `BENCH_SCALE`) — uniformly scale every
+    ///   pinned count for this run only (never rewrites the manifest).
+    /// * a bare positional substring — run/recalibrate ONLY the workloads
+    ///   whose `<bin>::<id>` or `<id>` contains it. `cargo bench --bench
+    ///   my_bench -- new` is the "optimize one workload" loop; combine with
+    ///   the flags in any order (`-- --scale 0.5 new`).
+    /// * no args — run every workload at its pinned count.
     pub fn run(self) {
         run_harness(self);
     }
@@ -557,6 +565,43 @@ fn resolve_scale(args: &[String]) -> f64 {
     }
 }
 
+/// Resolve an optional workload filter: the first *positional* argv token
+/// (not a recognized flag nor a flag's value). Passing a bare substring
+/// after `--` — `cargo bench --bench my_bench -- new` — runs (or
+/// recalibrates) ONLY the workloads whose `<bin>::<id>` or `<id>` contains
+/// that substring, exactly the "optimize one workload" loop.
+///
+/// `--calibrate <secs>` and `--scale <factor>` (plus any other `-`-prefixed
+/// token cargo may inject) are skipped so the filter is unambiguous
+/// regardless of flag order.
+fn resolve_filter(args: &[String]) -> Option<String> {
+    let mut i = 1; // skip argv[0] (the executable path)
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--calibrate" || a == "--scale" {
+            i += 2; // skip the flag AND its value
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(a.clone());
+    }
+    None
+}
+
+/// Does a workload pass the active filter? Matches the substring against
+/// both the fully-qualified `<bin>::<id>` key and the bare `id`, so either
+/// `-- record_id_single/new` or `-- new` selects the same workload. No
+/// filter → everything matches.
+fn workload_matches(key: &str, id: &str, filter: Option<&str>) -> bool {
+    match filter {
+        None => true,
+        Some(f) => key.contains(f) || id.contains(f),
+    }
+}
+
 fn run_harness(mut h: Harness) {
     let args: Vec<String> = std::env::args().collect();
     let calibrate_secs = args
@@ -564,17 +609,34 @@ fn run_harness(mut h: Harness) {
         .position(|a| a == "--calibrate")
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse::<f64>().ok());
+    let filter = resolve_filter(&args);
 
     let path = manifest_path(&h.manifest_dir);
     let mut manifest = load_manifest(&path);
 
     if let Some(secs) = calibrate_secs {
-        println!("== calibrate `{}` @ {secs}s/workload ==", h.bin);
+        match &filter {
+            Some(f) => println!(
+                "== calibrate `{}` @ {secs}s/workload (filter: `{f}`) ==",
+                h.bin
+            ),
+            None => println!("== calibrate `{}` @ {secs}s/workload ==", h.bin),
+        }
+        let mut matched = 0usize;
         for (id, w) in h.benches.iter_mut() {
             let key = format!("{}::{}", h.bin, id);
+            if !workload_matches(&key, id, filter.as_deref()) {
+                continue;
+            }
+            matched += 1;
             let n = calibrate_one(w, Duration::from_secs_f64(secs));
             println!("  {key} -> {n} iters");
             manifest.insert(key, n);
+        }
+        if let Some(f) = &filter {
+            if matched == 0 {
+                println!("  (no workload in `{}` matched filter `{f}`)", h.bin);
+            }
         }
         if !save_manifest(&path, &manifest) {
             std::process::exit(1);
@@ -590,12 +652,23 @@ fn run_harness(mut h: Harness) {
     // still-comparable-across-runs sweep for a quick day-to-day check;
     // `1.0` (default) is the full calibrated signal.
     let scale = resolve_scale(&args);
-    println!("== run `{}` (fixed iterations, scale={scale:.3}) ==", h.bin);
+    match &filter {
+        Some(f) => println!(
+            "== run `{}` (fixed iterations, scale={scale:.3}, filter: `{f}`) ==",
+            h.bin
+        ),
+        None => println!("== run `{}` (fixed iterations, scale={scale:.3}) ==", h.bin),
+    }
     let mut grand_ns = 0f64;
     let mut manifest_dirty = false;
+    let mut matched = 0usize;
     let run_start = Instant::now();
     for (id, w) in h.benches.iter_mut() {
         let key = format!("{}::{}", h.bin, id);
+        if !workload_matches(&key, id, filter.as_deref()) {
+            continue;
+        }
+        matched += 1;
         // Self-healing: a workload with no manifest entry yet (new since
         // the last `--calibrate` pass, or a target-level "already
         // calibrated" skip in a caller like bench-cli's `calibrate_all_at`
@@ -628,6 +701,11 @@ fn run_harness(mut h: Harness) {
         );
     }
     let wall = run_start.elapsed();
+    if let Some(f) = &filter {
+        if matched == 0 {
+            println!("  (no workload in `{}` matched filter `{f}`)", h.bin);
+        }
+    }
     println!("  {:-<90}", "");
     println!(
         "  `{}` wall {:.3}s   SUM(ns/op) = {grand_ns:.1}",

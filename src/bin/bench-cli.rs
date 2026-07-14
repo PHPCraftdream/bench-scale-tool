@@ -16,7 +16,13 @@
 //! bench-cli list
 //! bench-cli calibrate <crate> <bench> [secs]
 //! bench-cli calibrate-all [secs] [--force]
-//! bench-cli run <crate> <bench> [scale]
+//! bench-cli run <crate> <bench> [mask] [-n N] [--scale s] [--keep-baseline]
+//!                                 # optimize-loop: build ONE bench, run the
+//!                                 # mask-matched workloads N times (default 1),
+//!                                 # print best/median/mean + delta vs the last
+//!                                 # run of that bench. `mask` is a workload-id
+//!                                 # substring (a single name is the narrowest
+//!                                 # mask); positional or via --only.
 //! bench-cli sweep [scale]
 //! bench-cli history [n]           # table of the last n sweeps (default 10)
 //! bench-cli history-diff [n1] [n2] # per-workload ns/op delta between two
@@ -178,17 +184,23 @@ fn main() -> ExitCode {
 fn print_usage() {
     eprintln!(
         "usage: bench-cli {{list|calibrate <crate> <bench> [secs]|calibrate-all [secs] [--force]|\
-         run <crate> <bench> [scale]|sweep [scale]|history [n]|history-diff [n1] [n2]|\
+         run <crate> <bench> [mask] [-n N] [--scale s] [--keep-baseline]|\
+         sweep [scale]|history [n]|history-diff [n1] [n2]|\
          calibrate-to-budget [target_secs] [--force]}}\n\
+         run  — optimize-loop: build ONE bench, run the mask-matched workloads N times \
+         (-n/--repeat, default 1), print best/median/mean + delta vs the last run of that \
+         bench. `mask` is a workload-id substring (a single name is the narrowest mask); pass \
+         it positionally or via --only. --keep-baseline diffs without overwriting the baseline.\n\
          --force recalibrates every target even if bench-iters.txt already has entries for it \
          (default: skip already-calibrated targets — resume-friendly after a killed run)."
     );
 }
 
-/// Walk up from the current working directory looking for a `Cargo.toml`
-/// that declares a `[workspace]` table and has a `crates/` subdirectory —
-/// the layout `bench-iters.txt`'s own manifest-path convention already
-/// assumes (`<workspace>/crates/<name>`). Works regardless of which
+/// Walk up from the current working directory to the nearest ancestor
+/// `Cargo.toml` that declares a `[workspace]` table. Layout-agnostic — the
+/// traditional `<workspace>/crates/<name>`, a flat `<workspace>/<member>`,
+/// or deeper nesting all resolve here; [`discover_targets`] then finds the
+/// bench targets wherever the members live. Works regardless of which
 /// subdirectory of the consuming repo the tool is invoked from.
 fn find_workspace_root() -> Result<PathBuf, String> {
     let mut dir = env::current_dir().map_err(|e| format!("reading current dir: {e}"))?;
@@ -196,7 +208,7 @@ fn find_workspace_root() -> Result<PathBuf, String> {
         let manifest = dir.join("Cargo.toml");
         if manifest.is_file() {
             if let Ok(text) = std::fs::read_to_string(&manifest) {
-                if text.contains("[workspace]") && dir.join("crates").is_dir() {
+                if text.contains("[workspace]") {
                     return Ok(dir);
                 }
             }
@@ -206,69 +218,119 @@ fn find_workspace_root() -> Result<PathBuf, String> {
         }
     }
     Err(
-        "could not find a workspace root (Cargo.toml with [workspace] + crates/) \
+        "could not find a workspace root (a Cargo.toml with a [workspace] table) \
          above the current directory — run bench-cli from inside the target workspace"
             .to_string(),
     )
 }
 
-/// Discover every `(crate, bench-name)` pair from `[[bench]]` sections in
-/// `crates/*/Cargo.toml` — a small hand-rolled TOML-ish scan (no toml dep):
-/// find `[[bench]]` table headers, then the next `name = "..."` line.
-fn discover_targets(repo_root: &Path) -> Result<Vec<Target>, String> {
-    let mut out = Vec::new();
-    let crates_dir = repo_root.join("crates");
-    let entries = std::fs::read_dir(&crates_dir)
-        .map_err(|e| format!("reading {}: {e}", crates_dir.display()))?;
-    let mut crate_dirs: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    crate_dirs.sort();
-
-    for dir in crate_dirs {
-        let manifest = dir.join("Cargo.toml");
-        let Ok(text) = std::fs::read_to_string(&manifest) else {
+/// The `[package] name = "..."` value from a manifest's text, if present.
+/// `cargo bench -p <name>` needs the PACKAGE name, which usually — but not
+/// always — matches the directory name; prefer the explicit value and fall
+/// back to the dir name only when absent.
+fn parse_package_name(text: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_package = t == "[package]";
             continue;
-        };
-        let crate_name = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
-
-        let lines: Vec<&str> = text.lines().collect();
-        let mut i = 0;
-        while i < lines.len() {
-            if lines[i].trim() == "[[bench]]" {
-                // Scan forward (bounded) for the `name = "..."` line that
-                // belongs to this table.
-                for line in lines.iter().skip(i + 1).take(5) {
-                    let trimmed = line.trim();
-                    if let Some(rest) = trimmed.strip_prefix("name") {
-                        let rest = rest.trim_start();
-                        if let Some(rest) = rest.strip_prefix('=') {
-                            let rest = rest.trim();
-                            if let Some(name) =
-                                rest.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-                            {
-                                out.push(Target {
-                                    crate_name: crate_name.clone(),
-                                    bench_name: name.to_string(),
-                                });
-                            }
-                            break;
-                        }
-                    }
-                    if trimmed.starts_with('[') {
-                        break; // hit the next table before finding `name`.
-                    }
-                }
+        }
+        if in_package {
+            if let Some(rest) = t.strip_prefix("name") {
+                let rest = rest.trim_start().strip_prefix('=')?.trim();
+                return rest
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .map(str::to_string);
             }
-            i += 1;
         }
     }
+    None
+}
+
+/// Scan a single crate directory's `Cargo.toml` for `[[bench]]` targets,
+/// appending one [`Target`] per `[[bench]] name = "..."` found. A small
+/// hand-rolled TOML-ish scan (no toml dep). No-op if the dir has no
+/// manifest. `crate_name` comes from `[package] name` when present, else the
+/// directory name.
+fn scan_crate_dir(dir: &Path, out: &mut Vec<Target>) {
+    let manifest = dir.join("Cargo.toml");
+    let Ok(text) = std::fs::read_to_string(&manifest) else {
+        return;
+    };
+    let crate_name = parse_package_name(&text).unwrap_or_else(|| {
+        dir.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string()
+    });
+
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == "[[bench]]" {
+            // Scan forward (bounded) for the `name = "..."` line that
+            // belongs to this table.
+            for line in lines.iter().skip(i + 1).take(5) {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("name") {
+                    let rest = rest.trim_start();
+                    if let Some(rest) = rest.strip_prefix('=') {
+                        let rest = rest.trim();
+                        if let Some(name) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                        {
+                            out.push(Target {
+                                crate_name: crate_name.clone(),
+                                bench_name: name.to_string(),
+                            });
+                        }
+                        break;
+                    }
+                }
+                if trimmed.starts_with('[') {
+                    break; // hit the next table before finding `name`.
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Discover every `(crate, bench-name)` pair across the workspace, layout-
+/// agnostically: scans both `<root>/crates/*` (the traditional layout) and
+/// `<root>/*` (flat-member layout), deduping so a member reachable by both
+/// is listed once. `[[bench]]` targets are found via [`scan_crate_dir`].
+fn discover_targets(repo_root: &Path) -> Result<Vec<Target>, String> {
+    // Candidate member directories: direct children of the root, plus direct
+    // children of `crates/` if it exists. Deduped and sorted for stable order.
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    for base in [repo_root.to_path_buf(), repo_root.join("crates")] {
+        let Ok(entries) = std::fs::read_dir(&base) else {
+            continue;
+        };
+        for e in entries.filter_map(|e| e.ok()) {
+            let p = e.path();
+            if p.is_dir() {
+                candidate_dirs.push(p);
+            }
+        }
+    }
+    candidate_dirs.sort();
+    candidate_dirs.dedup();
+
+    let mut out = Vec::new();
+    for dir in &candidate_dirs {
+        scan_crate_dir(dir, &mut out);
+    }
+    // Dedup targets by (crate, bench) — a member found via both `root/*` and
+    // `root/crates/*` (impossible in practice, but cheap to guard) or two
+    // manifests declaring the same bench name won't double-run.
+    out.sort_by(|a, b| {
+        (a.crate_name.as_str(), a.bench_name.as_str())
+            .cmp(&(b.crate_name.as_str(), b.bench_name.as_str()))
+    });
+    out.dedup_by(|a, b| a.crate_name == b.crate_name && a.bench_name == b.bench_name);
     Ok(out)
 }
 
@@ -379,6 +441,65 @@ fn build_all_benches(repo_root: &Path) -> Result<BTreeMap<String, PathBuf>, Stri
         map.insert(name, PathBuf::from(exe));
     }
     Ok(map)
+}
+
+/// Build a SINGLE `[[bench]]` target and return its executable path — the
+/// focused-`run` counterpart of [`build_all_benches`]. One
+/// `cargo bench -p <crate> --bench <name> --no-run` invocation, so the
+/// per-repeat optimize loop re-runs the already-built `.exe` directly with
+/// no `cargo` freshness-check in the hot loop.
+fn build_one_bench(
+    repo_root: &Path,
+    crate_name: &str,
+    bench_name: &str,
+) -> Result<PathBuf, String> {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(repo_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .args([
+            "bench",
+            "-p",
+            crate_name,
+            "--bench",
+            bench_name,
+            "--no-run",
+            "--message-format=json",
+        ]);
+    let output = cmd.output().map_err(|e| {
+        format!("spawning cargo bench --no-run for {crate_name}::{bench_name}: {e}")
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo bench -p {crate_name} --bench {bench_name} --no-run failed: {}",
+            output.status
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        if !line.contains("\"reason\":\"compiler-artifact\"")
+            || !line.contains("\"kind\":[\"bench\"]")
+        {
+            continue;
+        }
+        let Some(target_start) = line.find("\"target\":{") else {
+            continue;
+        };
+        let Some(name) = json_str_field(&line[target_start..], "name") else {
+            continue;
+        };
+        if name != bench_name {
+            continue;
+        }
+        if let Some(exe) = json_str_field(line, "executable") {
+            return Ok(PathBuf::from(exe));
+        }
+    }
+    Err(format!(
+        "no executable produced for {crate_name}::{bench_name} \
+         (build failure, or no [[bench]] named `{bench_name}` in `{crate_name}`)"
+    ))
 }
 
 /// Look up `t`'s prebuilt executable in `exe_map`, or a descriptive error
@@ -609,6 +730,194 @@ fn format_epoch_utc(epoch_secs: u64) -> String {
     format!("{year:04}-{m_num:02}-{d:02} {h:02}:{m:02}:{s:02}")
 }
 
+// ---------------------------------------------------------------------------
+// Focused `run` — the "optimize one workload" loop: pick one bench (and
+// optionally a workload mask), run it N times, aggregate, and diff against a
+// rolling per-bench baseline.
+// ---------------------------------------------------------------------------
+
+/// Per-bench focused-run baselines. Sectioned plain text at the workspace
+/// root — a `[<bench>]` header, then `key = ns_per` lines. Rolling: each
+/// `run` overwrites its bench's section (unless `--keep-baseline`), so a
+/// plain `run` always shows "delta since my last run of this bench". Safe
+/// to delete or gitignore.
+const BASELINE_FILE: &str = "bench-run-baselines.txt";
+
+/// Parsed `run` invocation. `mask` selects workloads inside the bench (a
+/// bare substring — a single workload name is just the narrowest mask);
+/// `repeat` is how many times to run the selected set for a stable reading.
+struct RunArgs {
+    crate_name: String,
+    bench_name: String,
+    mask: Option<String>,
+    scale: String,
+    repeat: usize,
+    keep_baseline: bool,
+}
+
+/// Parse `run`'s argv (already stripped of the `run` subcommand):
+/// `<crate> <bench> [mask] [--scale s] [-n N | --repeat N] [--only mask]
+/// [--keep-baseline]`. The mask may be given positionally (3rd arg) or via
+/// `--only`; `--only` wins if both are present.
+fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
+    let usage = "usage: run <crate> <bench> [mask] [--scale s] [-n N | --repeat N] \
+                 [--only <mask>] [--keep-baseline]";
+    let (keep_baseline, args) = extract_flag(args, "--keep-baseline");
+    let (scale_opt, args) = extract_value(&args, "--scale");
+    let (only_opt, args) = extract_value(&args, "--only");
+    let (repeat_long, args) = extract_value(&args, "--repeat");
+    let (repeat_short, args) = extract_value(&args, "-n");
+
+    let [crate_name, bench_name, positional @ ..] = args.as_slice() else {
+        return Err(usage.to_string());
+    };
+
+    let repeat = repeat_long
+        .or(repeat_short)
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| format!("--repeat/-n needs a positive integer, got `{s}`"))
+        })
+        .transpose()?
+        .unwrap_or(1)
+        .max(1);
+
+    let mask = only_opt.or_else(|| positional.first().cloned());
+
+    Ok(RunArgs {
+        crate_name: crate_name.clone(),
+        bench_name: bench_name.clone(),
+        mask,
+        scale: scale_opt.unwrap_or_else(|| "1".to_string()),
+        repeat,
+        keep_baseline,
+    })
+}
+
+/// `(best/min, median, mean)` of a non-empty sample set. `median` averages
+/// the two middle points on an even count. Empty input → all zeros (callers
+/// never pass empty — a workload always produces at least one sample).
+fn aggregate(samples: &[f64]) -> (f64, f64, f64) {
+    if samples.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let best = sorted[0];
+    let mid = sorted.len() / 2;
+    let median = if sorted.len() % 2 == 0 {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    } else {
+        sorted[mid]
+    };
+    let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+    (best, median, mean)
+}
+
+/// Load `bench-run-baselines.txt` into `bench -> (key -> ns_per)`.
+fn load_baselines(repo_root: &Path) -> BTreeMap<String, BTreeMap<String, f64>> {
+    let path = repo_root.join(BASELINE_FILE);
+    let mut out: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return out;
+    };
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(bench) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            current = Some(bench.to_string());
+            out.entry(bench.to_string()).or_default();
+            continue;
+        }
+        if let (Some(bench), Some((k, v))) = (current.as_ref(), line.split_once('=')) {
+            if let Ok(ns) = v.trim().parse::<f64>() {
+                out.entry(bench.clone())
+                    .or_default()
+                    .insert(k.trim().to_string(), ns);
+            }
+        }
+    }
+    out
+}
+
+/// Rewrite `bench-run-baselines.txt` from `bench -> (key -> ns_per)`.
+fn save_baselines(
+    repo_root: &Path,
+    map: &BTreeMap<String, BTreeMap<String, f64>>,
+) -> Result<(), String> {
+    let path = repo_root.join(BASELINE_FILE);
+    let mut out = String::new();
+    out.push_str("# Focused-run baselines (bench-scale-tool).\n");
+    out.push_str(
+        "# Per bench: [<bench>] header, then <bin>::<id> = <ns/op> (median of the run).\n",
+    );
+    out.push_str("# Rolling — each `bench-cli run` overwrites its bench unless --keep-baseline.\n");
+    out.push_str("# Safe to delete or gitignore; it's a convenience baseline, not history.\n\n");
+    for (bench, workloads) in map {
+        if workloads.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("[{bench}]\n"));
+        for (k, v) in workloads {
+            out.push_str(&format!("{k} = {v}\n"));
+        }
+        out.push('\n');
+    }
+    std::fs::write(&path, out).map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+/// Print the per-workload aggregate table for a focused run: best/median/mean
+/// across the `repeat` runs, plus the delta of THIS run's median vs the
+/// stored baseline median (if any). Rows sorted by biggest regression first.
+fn render_run_report(
+    bench_name: &str,
+    repeat: usize,
+    samples: &BTreeMap<String, Vec<f64>>,
+    baseline: &BTreeMap<String, f64>,
+) {
+    println!();
+    println!(
+        "  {:<46} {:>4} {:>11} {:>11} {:>11} {:>11}",
+        format!("workload  (bench `{bench_name}`)"),
+        "runs",
+        "best",
+        "median",
+        "mean",
+        "Δ median"
+    );
+
+    // Compute rows, sort by delta% desc (biggest regression first); workloads
+    // with no baseline are shown last as "(new)".
+    let mut rows: Vec<(String, usize, f64, f64, f64, Option<f64>)> = Vec::new();
+    for (key, vals) in samples {
+        let (best, median, mean) = aggregate(vals);
+        let pct = baseline
+            .get(key)
+            .filter(|&&b| b != 0.0)
+            .map(|&b| (median - b) / b * 100.0);
+        rows.push((key.clone(), vals.len(), best, median, mean, pct));
+    }
+    rows.sort_by(|a, b| {
+        let ka = a.5.unwrap_or(f64::NEG_INFINITY);
+        let kb = b.5.unwrap_or(f64::NEG_INFINITY);
+        kb.partial_cmp(&ka).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    for (key, n, best, median, mean, pct) in &rows {
+        let delta = match pct {
+            Some(p) if *p > 1.0 => format!("{p:>+8.1}% slow"),
+            Some(p) if *p < -1.0 => format!("{p:>+8.1}% fast"),
+            Some(p) => format!("{p:>+8.1}%  ~"),
+            None => "     (new)".to_string(),
+        };
+        println!("  {key:<46} {n:>4} {best:>11.2} {median:>11.2} {mean:>11.2} {delta:>11}");
+    }
+    let _ = repeat; // reflected per-row as `runs`; kept in the signature for clarity.
+}
+
 fn cmd_list(repo_root: &Path) -> Result<(), String> {
     let targets = discover_targets(repo_root)?;
     for t in &targets {
@@ -810,6 +1119,31 @@ fn extract_flag(args: &[String], flag: &str) -> (bool, Vec<String>) {
     (present, remaining)
 }
 
+/// Pull a `--flag <value>` pair out of `args`, returning `(value, remaining)`
+/// with both tokens removed — the remaining positional args keep their
+/// relative order. `None` if the flag is absent (or present with no
+/// following value).
+fn extract_value(args: &[String], flag: &str) -> (Option<String>, Vec<String>) {
+    let mut remaining = Vec::new();
+    let mut value = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            if let Some(v) = args.get(i + 1) {
+                value = Some(v.clone());
+                i += 2;
+                continue;
+            }
+            // trailing flag with no value — just drop it.
+            i += 1;
+            continue;
+        }
+        remaining.push(args[i].clone());
+        i += 1;
+    }
+    (value, remaining)
+}
+
 fn cmd_calibrate_all(repo_root: &Path, args: &[String]) -> Result<(), String> {
     let (force, args) = extract_flag(args, "--force");
     let secs = args.first().cloned().unwrap_or_else(|| "1".to_string());
@@ -834,12 +1168,80 @@ fn cmd_calibrate_all(repo_root: &Path, args: &[String]) -> Result<(), String> {
     }
 }
 
+/// Focused optimize-loop run. Builds ONE bench, runs the mask-selected
+/// workloads `repeat` times, aggregates best/median/mean, and diffs this
+/// run's median against the rolling per-bench baseline — the tight
+/// edit → run → read-the-delta cycle for optimizing a single workload.
 fn cmd_run(repo_root: &Path, args: &[String]) -> Result<(), String> {
-    let [crate_name, bench_name, rest @ ..] = args else {
-        return Err("usage: run <crate> <bench> [scale]".to_string());
-    };
-    let scale = rest.first().cloned().unwrap_or_else(|| "1".to_string());
-    cargo_bench(repo_root, crate_name, bench_name, &["--scale", &scale])
+    let ra = parse_run_args(args)?;
+
+    match &ra.mask {
+        Some(m) => println!(
+            "==> run {}::{} mask=`{m}` x{} @ scale={}",
+            ra.crate_name, ra.bench_name, ra.repeat, ra.scale
+        ),
+        None => println!(
+            "==> run {}::{} (all workloads) x{} @ scale={}",
+            ra.crate_name, ra.bench_name, ra.repeat, ra.scale
+        ),
+    }
+
+    let exe = build_one_bench(repo_root, &ra.crate_name, &ra.bench_name)?;
+
+    // Focused run: stream to stdout only (a no-op RunLog), never clobber the
+    // sweep's `bench-run.log`.
+    let mut log = RunLog { file: None };
+    let mut extra: Vec<&str> = vec!["--scale", &ra.scale];
+    if let Some(m) = &ra.mask {
+        extra.push(m); // bare positional → the harness's workload filter.
+    }
+
+    // Collect ns/op samples per workload across the `repeat` runs.
+    let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for i in 0..ra.repeat {
+        if ra.repeat > 1 {
+            println!("--- run {}/{} ---", i + 1, ra.repeat);
+        }
+        let stdout = run_bench_exe_captured(repo_root, &exe, &extra, &mut log)?;
+        let parsed = parse_bench_output(&ra.bench_name, &stdout);
+        if parsed.is_empty() {
+            return Err(format!(
+                "no workloads ran for {}::{}{} — check the mask matches an actual workload id",
+                ra.crate_name,
+                ra.bench_name,
+                ra.mask
+                    .as_deref()
+                    .map(|m| format!(" (mask `{m}`)"))
+                    .unwrap_or_default()
+            ));
+        }
+        for (key, ns) in parsed {
+            samples.entry(key).or_default().push(ns);
+        }
+    }
+
+    // Diff vs the rolling per-bench baseline, then refresh it (median).
+    let mut baselines = load_baselines(repo_root);
+    let prev = baselines.get(&ra.bench_name).cloned().unwrap_or_default();
+    if prev.is_empty() {
+        println!(
+            "  (no baseline yet for `{}` — this run becomes it)",
+            ra.bench_name
+        );
+    }
+    render_run_report(&ra.bench_name, ra.repeat, &samples, &prev);
+
+    if ra.keep_baseline {
+        println!("  (--keep-baseline: baseline left unchanged)");
+    } else {
+        let medians: BTreeMap<String, f64> = samples
+            .iter()
+            .map(|(k, v)| (k.clone(), aggregate(v).1))
+            .collect();
+        baselines.insert(ra.bench_name.clone(), medians);
+        save_baselines(repo_root, &baselines)?;
+    }
+    Ok(())
 }
 
 fn cmd_sweep(repo_root: &Path, args: &[String]) -> Result<(), String> {
@@ -1310,5 +1712,163 @@ mod tests {
         assert_eq!(idx_from_end(1), Some(4));
         assert_eq!(idx_from_end(5), Some(0));
         assert_eq!(idx_from_end(6), None, "asking for more history than exists");
+    }
+
+    fn strs(tokens: &[&str]) -> Vec<String> {
+        tokens.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn extract_value_pulls_flag_and_value() {
+        let (v, rest) = extract_value(&strs(&["a", "--scale", "0.5", "b"]), "--scale");
+        assert_eq!(v.as_deref(), Some("0.5"));
+        assert_eq!(rest, strs(&["a", "b"]));
+    }
+
+    #[test]
+    fn extract_value_absent_is_none() {
+        let (v, rest) = extract_value(&strs(&["a", "b"]), "--scale");
+        assert_eq!(v, None);
+        assert_eq!(rest, strs(&["a", "b"]));
+    }
+
+    #[test]
+    fn parse_run_args_positional_mask_and_defaults() {
+        let ra = parse_run_args(&strs(&["mycrate", "mybench", "new"])).unwrap();
+        assert_eq!(ra.crate_name, "mycrate");
+        assert_eq!(ra.bench_name, "mybench");
+        assert_eq!(ra.mask.as_deref(), Some("new"));
+        assert_eq!(ra.scale, "1");
+        assert_eq!(ra.repeat, 1);
+        assert!(!ra.keep_baseline);
+    }
+
+    #[test]
+    fn parse_run_args_flags_in_any_order() {
+        // repeat via -n, scale via --scale, mask via --only, keep-baseline flag.
+        let ra = parse_run_args(&strs(&[
+            "c",
+            "b",
+            "-n",
+            "20",
+            "--scale",
+            "0.1",
+            "--only",
+            "insert",
+            "--keep-baseline",
+        ]))
+        .unwrap();
+        assert_eq!(ra.mask.as_deref(), Some("insert"));
+        assert_eq!(ra.scale, "0.1");
+        assert_eq!(ra.repeat, 20);
+        assert!(ra.keep_baseline);
+    }
+
+    #[test]
+    fn parse_run_args_only_overrides_positional_mask() {
+        let ra = parse_run_args(&strs(&["c", "b", "positional", "--only", "flagmask"])).unwrap();
+        assert_eq!(ra.mask.as_deref(), Some("flagmask"));
+    }
+
+    #[test]
+    fn parse_run_args_repeat_floor_is_one() {
+        let ra = parse_run_args(&strs(&["c", "b", "--repeat", "0"])).unwrap();
+        assert_eq!(ra.repeat, 1);
+    }
+
+    #[test]
+    fn parse_run_args_missing_positionals_errors() {
+        assert!(parse_run_args(&strs(&["onlycrate"])).is_err());
+    }
+
+    #[test]
+    fn aggregate_odd_and_even() {
+        let (best, median, mean) = aggregate(&[10.0, 30.0, 20.0]);
+        assert_eq!(best, 10.0);
+        assert_eq!(median, 20.0);
+        assert!((mean - 20.0).abs() < 1e-9);
+
+        let (best, median, mean) = aggregate(&[10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(best, 10.0);
+        assert_eq!(median, 25.0); // (20+30)/2
+        assert!((mean - 25.0).abs() < 1e-9);
+
+        let (best, median, mean) = aggregate(&[7.0]);
+        assert_eq!((best, median, mean), (7.0, 7.0, 7.0));
+    }
+
+    #[test]
+    fn parse_package_name_prefers_explicit() {
+        let toml = "[package]\nname = \"real-name\"\nversion = \"0.1.0\"\n";
+        assert_eq!(parse_package_name(toml).as_deref(), Some("real-name"));
+        // A `name` under a non-[package] table must not be picked up.
+        let toml2 = "[lib]\nname = \"libname\"\n[package]\nname = \"pkg\"\n";
+        assert_eq!(parse_package_name(toml2).as_deref(), Some("pkg"));
+        assert_eq!(parse_package_name("[package]\nversion=\"1\"\n"), None);
+    }
+
+    #[test]
+    fn baselines_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "bench-cli-baseline-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut map: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
+        let mut a = BTreeMap::new();
+        a.insert("record_id::new".to_string(), 131.6);
+        a.insert("record_id::push".to_string(), 88.2);
+        map.insert("record_id".to_string(), a);
+        let mut b = BTreeMap::new();
+        b.insert("filter_eval::eq".to_string(), 12.3);
+        map.insert("filter_eval".to_string(), b);
+
+        save_baselines(&dir, &map).unwrap();
+        let loaded = load_baselines(&dir);
+        assert_eq!(loaded, map);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_targets_flat_and_crates_layout() {
+        use std::io::Write as _;
+        let root = std::env::temp_dir().join(format!(
+            "bench-cli-discover-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        // Flat member: <root>/flatmember/Cargo.toml
+        let flat = root.join("flatmember");
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::File::create(flat.join("Cargo.toml"))
+            .unwrap()
+            .write_all(b"[package]\nname = \"flatpkg\"\n[[bench]]\nname = \"flatbench\"\nharness = false\n")
+            .unwrap();
+        // crates/ member: <root>/crates/nested/Cargo.toml
+        let nested = root.join("crates").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::File::create(nested.join("Cargo.toml"))
+            .unwrap()
+            .write_all(b"[package]\nname = \"nestedpkg\"\n[[bench]]\nname = \"nestedbench\"\nharness = false\n")
+            .unwrap();
+
+        let targets = discover_targets(&root).unwrap();
+        let names: Vec<(String, String)> = targets
+            .iter()
+            .map(|t| (t.crate_name.clone(), t.bench_name.clone()))
+            .collect();
+        assert!(
+            names.contains(&("flatpkg".to_string(), "flatbench".to_string())),
+            "flat-layout member must be discovered: {names:?}"
+        );
+        assert!(
+            names.contains(&("nestedpkg".to_string(), "nestedbench".to_string())),
+            "crates/ member must be discovered: {names:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
